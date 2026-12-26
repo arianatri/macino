@@ -1,5 +1,10 @@
 # What’s new
 
+## 1.1.8
+
+- Serve the Samsung-compatible H.264 transport stream with matching DLNA metadata.
+- Reject unavailable live-stream byte ranges so TV playback can start.
+
 ## 1.1.7
 
 - Use the macOS display picker to authorize the selected screen for each TV sharing session.

@@ -23,7 +23,10 @@ struct MirrorProfile: Equatable {
     let muxArgs: [String]
 
     var dlnaFlags: String {
-        dlnaPN + "DLNA.ORG_OP=01;DLNA.ORG_CI=0;" +
+        if id == "m2ts-h264" {
+            return dlnaPN + "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=ED100000000000000000000000000000"
+        }
+        return dlnaPN + "DLNA.ORG_OP=01;DLNA.ORG_CI=0;" +
         "DLNA.ORG_FLAGS=01500000000000000000000000000000"
     }
 
@@ -87,18 +90,18 @@ struct MirrorProfile: Equatable {
 
         MirrorProfile(
             id: "m2ts-h264",
-            title: "H.264 / M2TS (HD)",
-            detail: "720p HD in a transport stream.",
-            mime: "video/vnd.dlna.mpeg-tts",
-            dlnaPN: "DLNA.ORG_PN=AVC_TS_MP_HD_AC3_T;",
-            fileExtension: "m2ts",
+            title: "H.264 / MPEG-TS (HD)",
+            detail: "720p HD with AC3 audio in a standard transport stream.",
+            mime: "video/mpeg",
+            dlnaPN: "DLNA.ORG_PN=AVC_TS_MP_HD_AC3_ISO;",
+            fileExtension: "ts",
             videoArgs: ["-vf", "scale=-2:720,format=yuv420p", "-r", "25",
                         "-c:v", "libx264", "-profile:v", "main", "-level", "3.1",
                         "-preset", "ultrafast", "-tune", "zerolatency",
                         "-b:v", "3500k", "-maxrate", "4M", "-bufsize", "6M", "-g", "50"],
             audioArgs: ["-c:a", "ac3", "-b:a", "192k", "-ar", "48000", "-ac", "2"],
             muxArgs: ["-max_interleave_delta", "500000", "-flush_packets", "1",
-                      "-mpegts_m2ts_mode", "1", "-f", "mpegts"]),
+                      "-f", "mpegts"]),
     ]
 
     static func by(id: String) -> MirrorProfile {

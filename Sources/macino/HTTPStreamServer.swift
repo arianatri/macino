@@ -134,6 +134,15 @@ final class HTTPStreamServer {
         }
         let hasRange = request.range(of: "Range:", options: .caseInsensitive) != nil
         let effectiveEnd = end ?? (Self.fakeSize - 1)
+        // A live stream cannot seek into bytes that haven't been produced.
+        // Some renderers probe a distant offset before starting playback.
+        lock.lock()
+        let base = sessionBase ?? 0
+        lock.unlock()
+        if hasRange && start > 0 && (start >= Self.fakeSize || base + start >= hub.total) {
+            _ = writeAll(fd, Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(Self.fakeSize)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            return
+        }
 
         var header = hasRange
             ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(start)-\(effectiveEnd)/\(Self.fakeSize)\r\n"
