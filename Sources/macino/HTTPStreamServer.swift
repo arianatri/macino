@@ -26,6 +26,22 @@ final class HTTPStreamServer {
 
     private let lock = NSLock()
     private var sessionBase: Int?                  // hub offset of client offset 0
+    private var deliveredBytes = 0
+    private var firstDelivery: Date?
+    private var lastDelivery: Date?
+    var expectedClientIP: String?
+
+    /// Only a streaming GET from the selected TV counts; HEAD and format probes do not.
+    var hasDeliveredStream: Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let firstDelivery, let lastDelivery else { return false }
+        return deliveredBytes >= 64 * 1024 && lastDelivery.timeIntervalSince(firstDelivery) >= 1
+    }
+
+    var lastStreamDelivery: Date? {
+        lock.lock(); defer { lock.unlock() }
+        return lastDelivery
+    }
 
     var mime: String = "video/mpeg"
     var dlnaFlags: String = ""
@@ -39,7 +55,7 @@ final class HTTPStreamServer {
 
     /// A fresh DLNA push means the TV starts counting file offsets at 0 again.
     func resetSession() {
-        lock.lock(); sessionBase = nil; lock.unlock()
+        lock.lock(); sessionBase = nil; deliveredBytes = 0; firstDelivery = nil; lastDelivery = nil; lock.unlock()
     }
 
     func start() throws {
@@ -96,6 +112,8 @@ final class HTTPStreamServer {
 
     private func serve(_ fd: Int32) {
         defer { close(fd) }
+        var receiveTimeout = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size))
         guard let request = readRequest(fd) else { return }
         let head = request.uppercased()
         let isHead = head.hasPrefix("HEAD")
@@ -125,13 +143,18 @@ final class HTTPStreamServer {
         guard writeAll(fd, Data(header.utf8)) else { return }
         if isHead { return }
 
-        // Bounded probe (the player sniffing a small part of the "file").
-        if let e = end, e - start + 1 <= 4 * 1024 * 1024 {
+        // TVs may probe the end of the advertised file. A request starting at
+        // zero can be actual playback, even when its range is small.
+        if let e = end, start > Self.fakeSize - 4 * 1024 * 1024, e >= start,
+           e - start + 1 <= 4 * 1024 * 1024 {
             let n = e - start + 1
             _ = writeAll(fd, hub.tail(n))
             onLog?("TV format check: \(n) bytes.")
             return
         }
+
+        let isSelectedTV = peerAddress(fd) == expectedClientIP
+        var remaining = end.map { max(0, $0 - start + 1) }
 
         var want: Int?
         lock.lock()
@@ -143,8 +166,33 @@ final class HTTPStreamServer {
             guard let self else { return }
             self.lock.lock(); self.sessionBase = base - start; self.lock.unlock()
         }, write: { data in
-            if !self.writeAll(fd, data) { throw DLNAError.network("client gone") }
+            let block = remaining.map { data.prefix($0) } ?? data[...]
+            if block.isEmpty { throw DLNAError.network("range complete") }
+            if !self.writeAll(fd, Data(block)) { throw DLNAError.network("client gone") }
+            if isSelectedTV {
+                self.lock.lock()
+                self.deliveredBytes = min(64 * 1024, self.deliveredBytes + block.count)
+                if self.firstDelivery == nil { self.firstDelivery = Date() }
+                self.lastDelivery = Date()
+                self.lock.unlock()
+            }
+            if let count = remaining {
+                remaining = count - block.count
+                if remaining == 0 { throw DLNAError.network("range complete") }
+            }
         })
+    }
+
+    private func peerAddress(_ fd: Int32) -> String? {
+        var address = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let result = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getpeername(fd, $0, &length)
+            }
+        }
+        guard result == 0 else { return nil }
+        return String(cString: inet_ntoa(address.sin_addr))
     }
 
     // MARK: Socket helpers

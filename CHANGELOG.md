@@ -1,5 +1,11 @@
 # What’s new
 
+## 1.1.3
+
+- Wait for the TV to receive stream data and report playback before showing it as sharing.
+- Send the advertised DLNA profile for H.264 and AC3, and keep local TV requests off the internet proxy.
+- Report stream startup and playback failures instead of showing a false connection.
+
 ## 1.1.2
 
 - Rewrote the TV sharing page, format descriptions and error messages in clear,

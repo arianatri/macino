@@ -64,6 +64,8 @@ final class StreamHub {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if total >= bytes { return true }
+            condition.lock(); let stopped = stopping; condition.unlock()
+            if stopped { return false }
             Thread.sleep(forTimeInterval: 0.25)
         }
         return total >= bytes

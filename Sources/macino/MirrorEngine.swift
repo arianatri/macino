@@ -18,7 +18,10 @@ final class MirrorEngine {
     static let streamPort: UInt16 = 8790
 
     private(set) var state: MirrorState = .idle {
-        didSet { DispatchQueue.main.async { self.onState?(self.state) } }
+        didSet {
+            let update = state
+            DispatchQueue.main.async { self.onState?(update) }
+        }
     }
     var onState: ((MirrorState) -> Void)?
     var onLog: ((String) -> Void)?
@@ -31,6 +34,7 @@ final class MirrorEngine {
     private var profile: MirrorProfile = .all[0]
     private var stoppedByUser = false
     private var audioCapture: SystemAudioCapture?
+    private var playbackStarted: Date?
 
     var isRunning: Bool {
         if case .idle = state { return false }
@@ -123,8 +127,7 @@ final class MirrorEngine {
             let hub = StreamHub(ffmpeg: ffmpeg,
                                 arguments: profile.ffmpegArguments(screenIndex: screen, audioFIFOPath: fifo?.path))
             hub.onEncoderFailure = { [weak self] message in
-                self?.state = .failed(message)
-                self?.teardown()
+                self?.fail(message)
             }
             self.hub = hub
             hub.start()
@@ -138,6 +141,7 @@ final class MirrorEngine {
             }
 
             let server = HTTPStreamServer(port: Self.streamPort, hub: hub)
+            server.expectedClientIP = described.ip
             server.mime = profile.mime
             server.dlnaFlags = profile.dlnaFlags
             server.onLog = { [weak self] in self?.onLog?($0) }
@@ -150,23 +154,49 @@ final class MirrorEngine {
             }
             self.server = server
 
-            // Give the TV a ~20 s cushion before it starts pulling: these
-            // players buffer very little themselves and stutter otherwise.
+            // Wait for real encoded data before asking the TV to open the URL.
             self.state = .preparing("Getting the stream ready for your TV…")
-            hub.waitForBuffer(bytes: StreamHub.burstBytes, timeout: 60)
-            if self.stoppedByUser { return }
+            let ready = hub.waitForBuffer(bytes: 256 * 1024, timeout: 30)
+            guard !self.stoppedByUser else { return }
+            guard ready else {
+                self.fail("The Mac's video stream didn't start. Check Screen Recording access for macino and FFmpeg, then try again.")
+                return
+            }
 
             let ip = Self.localAddress(towards: described.ip)
+            guard ip != "127.0.0.1" else {
+                self.fail("macino couldn't find a network route to your TV. Check that both devices are on the same network.")
+                return
+            }
             self.streamURL = "http://\(ip):\(Self.streamPort)/screen.\(profile.fileExtension)"
             self.onLog?("Stream URL: \(self.streamURL)")
 
             do {
                 try self.push()
             } catch {
-                self.state = .failed(error.localizedDescription)
-                self.teardown()
+                self.fail(error.localizedDescription)
                 return
             }
+            guard !self.stoppedByUser else { return }
+            self.state = .preparing("Waiting for your TV to receive the stream…")
+            let deadline = Date().addingTimeInterval(25)
+            var confirmed = false
+            while Date() < deadline && !self.stoppedByUser {
+                if server.hasDeliveredStream, transport.transportState() == "PLAYING" {
+                    confirmed = true
+                    break
+                }
+                Thread.sleep(forTimeInterval: 1)
+            }
+            guard !self.stoppedByUser else { return }
+            guard confirmed else {
+                let message = server.hasDeliveredStream
+                    ? "The TV received data but didn't confirm playback. Try a different video format."
+                    : "The TV didn't receive the stream. Check the local network connection and try again."
+                self.fail(message)
+                return
+            }
+            self.playbackStarted = Date()
             self.state = .mirroring(described.name)
             self.startWatchdog()
         }
@@ -229,6 +259,7 @@ final class MirrorEngine {
 
     private func teardown() {
         watchdog?.cancel(); watchdog = nil
+        playbackStarted = nil
         audioCapture?.stop(); audioCapture = nil
         server?.stop(); server = nil
         hub?.stop(); hub = nil
@@ -243,18 +274,19 @@ final class MirrorEngine {
         timer.setEventHandler { [weak self] in
             guard let self, let transport = self.transport, !self.stoppedByUser else { return }
             let current = transport.transportState() ?? "?"
+            let lastDelivery = self.server?.lastStreamDelivery
+            let streamIsActive = lastDelivery.map { Date().timeIntervalSince($0) < 15 } ?? false
             switch current {
-            case "PLAYING":
+            case "PLAYING" where streamIsActive:
                 failures = 0
-            case "STOPPED", "NO_MEDIA_PRESENT":
+            case "PLAYING", "STOPPED", "NO_MEDIA_PRESENT", "?":
                 failures += 1
-                if failures > 8 {
-                    self.state = .failed("The TV stopped the stream. Try a different video format.")
-                    self.teardown()
+                if failures >= 3 {
+                    self.fail("The TV stopped receiving the stream. Check the network or try a different video format.")
                     return
                 }
                 self.onLog?("The TV stopped playback. Trying to reconnect…")
-                try? self.push()
+                do { try self.push() } catch { self.fail(error.localizedDescription) }
             default:
                 break
             }

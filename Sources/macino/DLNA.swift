@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import CFNetwork
 
 // MARK: - Model
 
@@ -149,18 +150,12 @@ enum SSDP {
         if let name = rxFirst(xml, #"<friendlyName>([^<]*)</friendlyName>"#) {
             dev.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let base = "\(device.location.scheme ?? "http")://\(device.location.host ?? "")" +
-                   (device.location.port.map { ":\($0)" } ?? "")
-
         for block in rxAll(xml, #"<service>(.*?)</service>"#) {
             guard let type = rxFirst(block, #"<serviceType>([^<]*)</serviceType>"#),
                   type.contains("AVTransport"),
                   var ctrl = rxFirst(block, #"<controlURL>([^<]*)</controlURL>"#) else { continue }
             ctrl = ctrl.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !ctrl.lowercased().hasPrefix("http") {
-                ctrl = base + (ctrl.hasPrefix("/") ? ctrl : "/" + ctrl)
-            }
-            dev.controlURL = URL(string: ctrl)
+            dev.controlURL = URL(string: ctrl, relativeTo: device.location)?.absoluteURL
             dev.serviceType = type
             break
         }
@@ -170,12 +165,26 @@ enum SSDP {
 
 // MARK: - Synchronous HTTP helpers
 
+/// UPnP control and description requests stay on the LAN, even when a system
+/// proxy is enabled for internet traffic.
+private let localDLNASession: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.connectionProxyDictionary = [
+        kCFNetworkProxiesHTTPEnable as String: false,
+        kCFNetworkProxiesHTTPSEnable as String: false,
+        kCFNetworkProxiesSOCKSEnable as String: false,
+        kCFNetworkProxiesProxyAutoConfigEnable as String: false,
+        kCFNetworkProxiesProxyAutoDiscoveryEnable as String: false
+    ]
+    return URLSession(configuration: configuration)
+}()
+
 func httpGetString(_ url: URL, timeout: TimeInterval) -> String? {
     var req = URLRequest(url: url, timeoutInterval: timeout)
     req.setValue("macino (macOS)", forHTTPHeaderField: "User-Agent")
     var result: String?
     let sem = DispatchSemaphore(value: 0)
-    URLSession.shared.dataTask(with: req) { data, _, _ in
+    localDLNASession.dataTask(with: req) { data, _, _ in
         if let d = data { result = String(decoding: d, as: UTF8.self) }
         sem.signal()
     }.resume()
@@ -211,15 +220,20 @@ struct AVTransport {
         var status = 0
         var netError: String?
         let sem = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        let task = localDLNASession.dataTask(with: req) { data, resp, err in
             if let e = err { netError = e.localizedDescription }
             status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if let d = data { text = String(decoding: d, as: UTF8.self) }
             sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 13)
+        }
+        task.resume()
+        guard sem.wait(timeout: .now() + 13) == .success else {
+            task.cancel()
+            throw DLNAError.network("The TV didn't respond. Check its network connection and try again.")
+        }
 
         if let e = netError { throw DLNAError.network(e) }
+        guard status != 0 else { throw DLNAError.network("The TV didn't respond to the playback request.") }
         if status >= 400 {
             let code = Int(rxFirst(text, #"<errorCode>(\d+)</errorCode>"#) ?? "") ?? status
             throw DLNAError.http(code, action)
