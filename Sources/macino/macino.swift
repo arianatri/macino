@@ -19,6 +19,7 @@ import Combine
     private var menuIcon: NSImage!
     var item: NSStatusItem!; let panel = MenuPanel(); let model = AppModel()
     func applicationDidFinishLaunching(_ notification: Notification) {
+        TVLocalAudio.shared.restore()
         NSApp.setActivationPolicy(.accessory)
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let image = NSImage(size: NSSize(width: 22, height: 22), flipped: false) { _ in
@@ -110,6 +111,7 @@ import Combine
     }
     func applicationWillTerminate(_ notification: Notification) {
         TVMirrorModel.shared.stop()
+        TVLocalAudio.shared.restore()
         AndroidScreenSession.shared.stop()
         ReaderModel.shared.closeDocument()
     }

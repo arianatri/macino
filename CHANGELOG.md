@@ -1,5 +1,10 @@
 # What’s new
 
+## 1.1.10
+
+- Choose TV-only or Mac-and-TV sound during screen sharing.
+- Restore the Mac output volume when sharing stops or macino restarts after an interruption.
+
 ## 1.1.9
 
 - Retry Samsung live playback with H.264 / MPEG-TS when an alternate format fails to start.

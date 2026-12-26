@@ -3,6 +3,11 @@ import AppKit
 import CoreGraphics
 import ScreenCaptureKit
 
+enum TVSoundRoute: String, CaseIterable {
+    case tvOnly = "TV only"
+    case both = "Mac and TV"
+}
+
 /// The system picker grants access to the display the user explicitly selects.
 private final class TVDisplayPicker: NSObject, SCContentSharingPickerObserver {
     var selected: ((SCContentFilter?, String?) -> Void)?
@@ -38,6 +43,11 @@ final class TVMirrorModel: ObservableObject {
     @Published var busy = false
     @Published var sharing = false
     @Published var audio = true
+    @Published var soundRoute: TVSoundRoute = TVSoundRoute(rawValue: UserDefaults.standard.string(forKey: "tvSoundRoute") ?? "") ?? .tvOnly {
+        didSet { UserDefaults.standard.set(soundRoute.rawValue, forKey: "tvSoundRoute") }
+    }
+    @Published var audioNotice: String?
+    private var playing = false
     @Published var profileID = "m2ts-h264"
     @Published var picking = false
     @Published var displayChosen = false
@@ -50,12 +60,17 @@ final class TVMirrorModel: ObservableObject {
         engine.onState = { [weak self] state in
             guard let self else { return }
             switch state {
-            case .idle: self.fallback = nil; self.sharing = false; self.status = "Sharing stopped."
+            case .idle:
+                self.releaseLocalAudio()
+                self.fallback = nil; self.sharing = false; self.status = "Sharing stopped."
             case .preparing(let message): self.sharing = true; self.status = message
             case .mirroring(let name):
+                self.playing = true
                 self.fallback = nil
                 self.sharing = true; self.status = "Sharing to \(name)."
+                self.applySoundRoute()
             case .failed(let message):
+                self.releaseLocalAudio()
                 if message.contains("received data but didn't confirm playback"), let fallback = self.fallback {
                     self.fallback = nil
                     self.profileID = "m2ts-h264"
@@ -69,6 +84,22 @@ final class TVMirrorModel: ObservableObject {
                 }
             }
         }
+    }
+
+    private func releaseLocalAudio() {
+        playing = false
+        TVLocalAudio.shared.restore()
+        audioNotice = nil
+    }
+
+    func applySoundRoute() {
+        guard playing, audio, soundRoute == .tvOnly else {
+            TVLocalAudio.shared.restore()
+            audioNotice = nil
+            return
+        }
+        audioNotice = TVLocalAudio.shared.silence() ? nil :
+            "This output device can't be muted by macino. Sound may still play on the Mac."
     }
 
     var selected: DLNADevice? { devices.first { $0.uuid == selectedID } }
@@ -135,14 +166,17 @@ final class TVMirrorModel: ObservableObject {
         self.displayFilter = nil
         displayChosen = false
     }
-    func stop() { fallback = nil; engine.stop(); sharing = false; status = "Sharing stopped." }
+    func stop() {
+        releaseLocalAudio()
+        fallback = nil; engine.stop(); sharing = false; status = "Sharing stopped."
+    }
 }
 
 struct TVMirrorView: View {
     @StateObject private var model = TVMirrorModel.shared
     var body: some View {
         VStack(spacing: 14) {
-            Card(title: "TV screen sharing", info: "Share your screen and optional system audio with a compatible DLNA TV on the same Wi-Fi. You'll need FFmpeg and Screen Recording access. macino captures system audio without an extra driver or changing your Mac's sound output. Protected content may appear black, and playback may have a short delay.") {
+            Card(title: "TV screen sharing", info: "Share your screen and optional system audio with a compatible DLNA TV on the same Wi-Fi. You'll need FFmpeg and Screen Recording access. Choose where sound plays during sharing. macino restores the Mac's output when sharing stops. Protected content may appear black, and playback may have a short delay.") {
                 HStack(spacing: 10) {
                     Image(systemName: "tv.and.mediabox.fill").font(.title2).foregroundStyle(.teal)
                     VStack(alignment: .leading, spacing: 3) {
@@ -161,6 +195,15 @@ struct TVMirrorView: View {
                     ForEach(MirrorProfile.all, id: \.id) { Text($0.title).tag($0.id) }
                 }.disabled(model.sharing)
                 Toggle("Send system audio to TV", isOn: $model.audio).disabled(model.sharing)
+                if model.audio {
+                    Picker("Sound output", selection: $model.soundRoute) {
+                        ForEach(TVSoundRoute.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .onChange(of: model.soundRoute) { _, _ in model.applySoundRoute() }
+                }
+                if let notice = model.audioNotice {
+                    Text(notice).font(.caption).foregroundStyle(.orange)
+                }
                 if !model.sharing {
                     Button(model.displayChosen ? "Change display" : "Choose display") { model.chooseDisplay() }
                         .disabled(model.picking)
