@@ -5,6 +5,7 @@
 //
 
 import Foundation
+import CoreGraphics
 
 enum MirrorState {
     case idle
@@ -33,8 +34,7 @@ final class MirrorEngine {
     private var streamURL: String = ""
     private var profile: MirrorProfile = .all[0]
     private var stoppedByUser = false
-    private var audioCapture: SystemAudioCapture?
-    private var playbackStarted: Date?
+    private var mediaCapture: ScreenMediaCapture?
 
     var isRunning: Bool {
         if case .idle = state { return false }
@@ -74,6 +74,28 @@ final class MirrorEngine {
     }
 
     private static func localAddress(towards host: String) -> String {
+        var destination = in_addr()
+        guard inet_pton(AF_INET, host, &destination) == 1 else { return "127.0.0.1" }
+        // Advertise an address on the TV's physical subnet even when a VPN
+        // supplies the default route. The VPN can still block LAN traffic.
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&interfaces) == 0 {
+            defer { freeifaddrs(interfaces) }
+            var cursor = interfaces
+            while let entry = cursor {
+                let item = entry.pointee
+                defer { cursor = item.ifa_next }
+                let flags = Int32(bitPattern: item.ifa_flags)
+                guard let address = item.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
+                      let mask = item.ifa_netmask, flags & IFF_UP != 0,
+                      flags & (IFF_LOOPBACK | IFF_POINTOPOINT) == 0 else { continue }
+                let ip = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
+                let netmask = UnsafeRawPointer(mask).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
+                if netmask.s_addr != 0 && (ip.s_addr & netmask.s_addr) == (destination.s_addr & netmask.s_addr) {
+                    return String(cString: inet_ntoa(ip))
+                }
+            }
+        }
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         defer { if fd >= 0 { close(fd) } }
         guard fd >= 0 else { return "127.0.0.1" }
@@ -95,12 +117,28 @@ final class MirrorEngine {
             }
         }
         guard got == 0 else { return "127.0.0.1" }
-        return String(cString: inet_ntoa(local.sin_addr))
+        // A tunnel address is not reachable by the TV on the local network.
+        var list: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&list) == 0 {
+            defer { freeifaddrs(list) }
+            var cursor = list
+            while let entry = cursor {
+                let item = entry.pointee
+                defer { cursor = item.ifa_next }
+                guard let address = item.ifa_addr, address.pointee.sa_family == UInt8(AF_INET) else { continue }
+                let ip = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
+                let flags = Int32(bitPattern: item.ifa_flags)
+                if ip.s_addr == local.sin_addr.s_addr && flags & (IFF_LOOPBACK | IFF_POINTOPOINT) == 0 {
+                    return String(cString: inet_ntoa(ip))
+                }
+            }
+        }
+        return "127.0.0.1"
     }
 
     // MARK: - Control
 
-    func start(device: DLNADevice, profile: MirrorProfile, captureAudio: Bool) {
+    func start(device: DLNADevice, profile: MirrorProfile, captureAudio: Bool, displayID: CGDirectDisplayID) {
         guard !isRunning else { return }
         stoppedByUser = false
         self.profile = profile
@@ -114,31 +152,26 @@ final class MirrorEngine {
             }
             let described = device.controlURL == nil ? SSDP.describe(device) : device
             guard described.controlURL != nil else {
-                self.state = .failed("\(described.name) doesn't support DLNA playback, so macino can't start a stream on it.")
+                self.state = .failed(described.descriptionError ?? "\(described.name) didn't provide a DLNA playback service.")
                 return
             }
             let transport = AVTransport(device: described)
             self.transport = transport
 
-            let listing = Self.deviceListing()
-            let screen = Self.screenIndex(from: listing)
+            let videoFIFO = FileManager.default.temporaryDirectory.appendingPathComponent("macino-video-\(UUID().uuidString).bgra")
             let fifo = captureAudio ? FileManager.default.temporaryDirectory.appendingPathComponent("macino-audio-\(UUID().uuidString).pcm") : nil
 
             let hub = StreamHub(ffmpeg: ffmpeg,
-                                arguments: profile.ffmpegArguments(screenIndex: screen, audioFIFOPath: fifo?.path))
+                                arguments: profile.ffmpegArguments(videoFIFOPath: videoFIFO.path, audioFIFOPath: fifo?.path))
             hub.onEncoderFailure = { [weak self] message in
                 self?.fail(message)
             }
             self.hub = hub
+            let capture = ScreenMediaCapture(videoFIFO: videoFIFO, audioFIFO: fifo, displayID: displayID)
+            capture.onFailure = { [weak self] message in self?.fail(message) }
+            self.mediaCapture = capture
+            capture.start()
             hub.start()
-            if let fifo {
-                let capture = SystemAudioCapture(fifoURL: fifo)
-                capture.onFailure = { [weak self] message in
-                    self?.fail(message)
-                }
-                self.audioCapture = capture
-                capture.start()
-            }
 
             let server = HTTPStreamServer(port: Self.streamPort, hub: hub)
             server.expectedClientIP = described.ip
@@ -159,13 +192,13 @@ final class MirrorEngine {
             let ready = hub.waitForBuffer(bytes: 256 * 1024, timeout: 30)
             guard !self.stoppedByUser else { return }
             guard ready else {
-                self.fail("The Mac's video stream didn't start. Check Screen Recording access for macino and FFmpeg, then try again.")
+                self.fail("The Mac's video stream didn't start. Check Screen Recording access for macino, then try again.")
                 return
             }
 
             let ip = Self.localAddress(towards: described.ip)
             guard ip != "127.0.0.1" else {
-                self.fail("macino couldn't find a network route to your TV. Check that both devices are on the same network.")
+                self.fail("macino couldn't find a local network address for your TV. Check Wi-Fi and try again with your VPN disconnected.")
                 return
             }
             self.streamURL = "http://\(ip):\(Self.streamPort)/screen.\(profile.fileExtension)"
@@ -196,7 +229,6 @@ final class MirrorEngine {
                 self.fail(message)
                 return
             }
-            self.playbackStarted = Date()
             self.state = .mirroring(described.name)
             self.startWatchdog()
         }
@@ -228,13 +260,17 @@ final class MirrorEngine {
         }
         self.profile = profile
         stoppedByUser = false
-        let listing = Self.deviceListing()
+        let videoFIFO = FileManager.default.temporaryDirectory.appendingPathComponent("macino-video-\(UUID().uuidString).bgra")
         let hub = StreamHub(ffmpeg: ffmpeg,
                             arguments: profile.ffmpegArguments(
-                                screenIndex: Self.screenIndex(from: listing),
+                                videoFIFOPath: videoFIFO.path,
                                 audioFIFOPath: nil))
         hub.onEncoderFailure = { [weak self] in self?.state = .failed($0) }
         self.hub = hub
+        let capture = ScreenMediaCapture(videoFIFO: videoFIFO, audioFIFO: nil, displayID: CGMainDisplayID())
+        capture.onFailure = { [weak self] in self?.fail($0) }
+        self.mediaCapture = capture
+        capture.start()
         hub.start()
         let server = HTTPStreamServer(port: Self.streamPort, hub: hub)
         server.mime = profile.mime
@@ -259,8 +295,7 @@ final class MirrorEngine {
 
     private func teardown() {
         watchdog?.cancel(); watchdog = nil
-        playbackStarted = nil
-        audioCapture?.stop(); audioCapture = nil
+        mediaCapture?.stop(); mediaCapture = nil
         server?.stop(); server = nil
         hub?.stop(); hub = nil
     }

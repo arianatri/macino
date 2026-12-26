@@ -108,7 +108,11 @@ import Combine
         panel.orderOut(nil); model.stop()
         if let outsideMonitor { NSEvent.removeMonitor(outsideMonitor); self.outsideMonitor = nil }
     }
-    func applicationWillTerminate(_ notification: Notification) { AndroidScreenSession.shared.stop(); ReaderModel.shared.closeDocument() }
+    func applicationWillTerminate(_ notification: Notification) {
+        TVMirrorModel.shared.stop()
+        AndroidScreenSession.shared.stop()
+        ReaderModel.shared.closeDocument()
+    }
     func applicationDidResignActive(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
             if !NSApp.isActive { self?.closePanel(automatic: true) }

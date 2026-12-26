@@ -11,6 +11,25 @@
 //
 
 import Foundation
+import Darwin
+
+private final class EncoderDiagnostics {
+    private let group = DispatchGroup()
+    private let lock = NSLock()
+    private var bytes = Data()
+    init() { group.enter() }
+    func append(_ data: Data) {
+        lock.lock(); defer { lock.unlock() }
+        bytes.append(data)
+        if bytes.count > 4096 { bytes.removeFirst(bytes.count - 4096) }
+    }
+    func finish() { group.leave() }
+    func wait() { _ = group.wait(timeout: .now() + 1) }
+    var message: String {
+        lock.lock(); defer { lock.unlock() }
+        return String(decoding: bytes, as: UTF8.self).split(separator: "\n").last.map(String.init) ?? ""
+    }
+}
 
 final class StreamHub {
 
@@ -52,10 +71,16 @@ final class StreamHub {
     func stop() {
         condition.lock()
         stopping = true
+        let child = process
+        process = nil
         condition.broadcast()
         condition.unlock()
-        process?.terminate()
-        process = nil
+        if let child, child.isRunning {
+            child.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+            }
+        }
     }
 
     /// Blocks until `bytes` have been produced (or the timeout expires).
@@ -74,8 +99,7 @@ final class StreamHub {
     // MARK: Producer
 
     private func pump() {
-        var consecutiveFailures = 0
-        while true {
+        do {
             condition.lock(); let done = stopping; condition.unlock()
             if done { return }
 
@@ -83,14 +107,27 @@ final class StreamHub {
             proc.executableURL = ffmpeg
             proc.arguments = arguments
             let out = Pipe()
+            let errors = Pipe()
             proc.standardOutput = out
-            proc.standardError = FileHandle.nullDevice
+            proc.standardError = errors
+            let diagnostics = EncoderDiagnostics()
             do { try proc.run() } catch {
                 onEncoderFailure?("Couldn't start FFmpeg: \(error.localizedDescription)")
                 return
             }
+            condition.lock()
+            if stopping { condition.unlock(); if proc.isRunning { proc.terminate() }; return }
             process = proc
-            let started = Date()
+            condition.unlock()
+            DispatchQueue.global(qos: .utility).async {
+                let handle = errors.fileHandleForReading
+                while true {
+                    let data = handle.availableData
+                    if data.isEmpty { break }
+                    diagnostics.append(data)
+                }
+                diagnostics.finish()
+            }
             let handle = out.fileHandleForReading
 
             while true {
@@ -105,23 +142,14 @@ final class StreamHub {
                 condition.unlock()
             }
 
-            proc.terminate()
-            condition.lock(); let stoppingNow = stopping; condition.unlock()
+            if proc.isRunning { proc.terminate() }
+            proc.waitUntilExit()
+            diagnostics.wait()
+            condition.lock(); let stoppingNow = stopping; process = nil; condition.unlock()
             if stoppingNow { return }
-
-            // Encoder died on its own — most likely a missing screen-recording
-            // permission or a disappearing capture device.
-            if Date().timeIntervalSince(started) < 3 {
-                consecutiveFailures += 1
-                if consecutiveFailures >= 3 {
-                    onEncoderFailure?("macino couldn't capture your screen. Allow Screen Recording for both macino and FFmpeg in "
-                        + "System Settings → Privacy & Security → Screen Recording, then try again.")
-                    return
-                }
-            } else {
-                consecutiveFailures = 0
-            }
-            Thread.sleep(forTimeInterval: 2)
+            let detail = diagnostics.message
+            onEncoderFailure?(detail.isEmpty ? "The video encoder stopped. Check Screen Recording access and try again."
+                : "The video encoder stopped: \(detail)")
         }
     }
 

@@ -1,4 +1,12 @@
 import SwiftUI
+import AppKit
+import CoreGraphics
+import ScreenCaptureKit
+
+struct SharedDisplay: Identifiable {
+    let id: CGDirectDisplayID
+    let name: String
+}
 
 @MainActor
 final class TVMirrorModel: ObservableObject {
@@ -10,6 +18,10 @@ final class TVMirrorModel: ObservableObject {
     @Published var sharing = false
     @Published var audio = true
     @Published var profileID = "m2ts-h264"
+    @Published var displays: [SharedDisplay] = []
+    @Published var displayID = CGMainDisplayID()
+    @Published var screenAccess = CGPreflightScreenCaptureAccess()
+    @Published var requestedAccess = false
     private let engine = MirrorEngine()
 
     private init() {
@@ -25,11 +37,45 @@ final class TVMirrorModel: ObservableObject {
     }
 
     var selected: DLNADevice? { devices.first { $0.uuid == selectedID } }
+    func checkAccess() {
+        let granted = CGPreflightScreenCaptureAccess()
+        if granted != screenAccess { screenAccess = granted }
+        if granted && displays.isEmpty { loadDisplays() }
+    }
+    func requestAccess() {
+        requestedAccess = true
+        screenAccess = CGRequestScreenCaptureAccess()
+        if screenAccess { loadDisplays() }
+        else { status = "Enable macino in Privacy & Security → Screen Recording. You may need to quit and reopen macino." }
+    }
+    func openScreenSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    func loadDisplays() {
+        guard CGPreflightScreenCaptureAccess() else { return }
+        Task {
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return }
+            displays = content.displays.enumerated().map { index, display in
+                SharedDisplay(id: display.displayID, name: display.displayID == CGMainDisplayID() ? "Main display" : "Display \(index + 1)")
+            }
+            if !displays.contains(where: { $0.id == displayID }) { displayID = CGMainDisplayID() }
+        }
+    }
     func refresh() {
         guard !busy else { return }
         busy = true; status = "Searching for TVs…"
         Task {
-            let found = await Task.detached(priority: .userInitiated) { SSDP.discover(timeout: 3) }.value
+            let found = await Task.detached(priority: .userInitiated) {
+                let devices = SSDP.discover(timeout: 3)
+                return await withTaskGroup(of: DLNADevice.self, returning: [DLNADevice].self) { group in
+                    for device in devices { group.addTask { SSDP.describe(device) } }
+                    var described: [DLNADevice] = []
+                    for await device in group { described.append(device) }
+                    return described
+                }
+            }.value
             devices = found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             if !devices.contains(where: { $0.uuid == selectedID }) { selectedID = devices.first?.uuid ?? "" }
             if found.isEmpty {
@@ -49,8 +95,18 @@ final class TVMirrorModel: ObservableObject {
             status = "TV sharing needs FFmpeg. Install it with Homebrew, then reopen macino."
             return
         }
+        checkAccess()
+        guard screenAccess else {
+            status = "Allow macino in System Settings → Privacy & Security → Screen Recording, then reopen macino."
+            return
+        }
         let profile = MirrorProfile.by(id: profileID)
-        engine.start(device: selected, profile: profile, captureAudio: audio)
+        guard displays.contains(where: { $0.id == displayID }) else {
+            loadDisplays()
+            status = "Choose a display after macino loads the available screens."
+            return
+        }
+        engine.start(device: selected, profile: profile, captureAudio: audio, displayID: displayID)
     }
     func stop() { engine.stop(); sharing = false; status = "Sharing stopped." }
 }
@@ -74,18 +130,40 @@ struct TVMirrorView: View {
                         ForEach(model.devices, id: \.uuid) { Text("\($0.name) • \($0.ip)").tag($0.uuid) }
                     }.disabled(model.sharing)
                 }
+                if !model.displays.isEmpty {
+                    Picker("Share display", selection: $model.displayID) {
+                        ForEach(model.displays) { Text($0.name).tag($0.id) }
+                    }.disabled(model.sharing)
+                }
+                if !model.screenAccess {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Screen Recording access is needed for the picture and system sound.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        HStack {
+                            Button("Enable Screen Recording") { model.requestAccess() }
+                            Button("Open Settings") { model.openScreenSettings() }
+                        }
+                        if model.requestedAccess {
+                            Text("After granting access, quit and reopen macino if it still appears disabled.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Picker("Video format", selection: $model.profileID) {
                     ForEach(MirrorProfile.all, id: \.id) { Text($0.title).tag($0.id) }
                 }.disabled(model.sharing)
                 Toggle("Send system audio to TV", isOn: $model.audio).disabled(model.sharing)
+                Text("The selected display and the Mac’s system sound are sent together. Play content on your Mac as usual.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text(model.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 HStack {
                     if model.sharing { Button("Stop sharing", role: .destructive) { model.stop() } }
-                    else { Button { model.start() } label: { Label("Start sharing", systemImage: "play.rectangle") }.buttonStyle(.borderedProminent).tint(.teal).disabled(model.selected == nil || model.busy) }
+                    else { Button { model.start() } label: { Label("Start sharing", systemImage: "play.rectangle") }.buttonStyle(.borderedProminent).tint(.teal).disabled(model.selected == nil || model.busy || !model.screenAccess) }
                     Spacer()
                     if model.busy { ProgressView().controlSize(.small) }
                 }
             }
-        }.onAppear { if model.devices.isEmpty { model.refresh() } }
+        }.onAppear { if model.devices.isEmpty { model.refresh() }; model.checkAccess() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.checkAccess() }
     }
 }

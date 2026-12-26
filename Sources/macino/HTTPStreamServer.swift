@@ -112,6 +112,10 @@ final class HTTPStreamServer {
 
     private func serve(_ fd: Int32) {
         defer { close(fd) }
+        if let expectedClientIP, peerAddress(fd) != expectedClientIP {
+            _ = writeAll(fd, Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            return
+        }
         var receiveTimeout = timeval(tv_sec: 10, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size))
         guard let request = readRequest(fd) else { return }
@@ -138,7 +142,7 @@ final class HTTPStreamServer {
         header += "Content-Type: \(mime)\r\n"
         header += "Accept-Ranges: bytes\r\n"
         header += "transferMode.dlna.org: Streaming\r\n"
-        header += "contentFeatures.dlna.org: http-get:*:\(mime):\(dlnaFlags)\r\n"
+        header += "contentFeatures.dlna.org: \(dlnaFlags)\r\n"
         header += "Connection: close\r\n\r\n"
         guard writeAll(fd, Data(header.utf8)) else { return }
         if isHead { return }

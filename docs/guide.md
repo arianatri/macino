@@ -42,17 +42,18 @@ Physical-device compatibility is not guaranteed for every phone.
 ## TV screen sharing
 
 Open **TV**, refresh the list, choose a DLNA television on the same network and
-start sharing. Stop sharing to end the stream. Choose a video profile if the TV
-does not accept the default format. Screen Recording permission is requested by
-macOS when capture starts. The stream stays on your local network. A few seconds
+select the display to share. Enable Screen Recording for macino, then start
+sharing. Stop sharing to end the stream. Choose a video profile if the TV
+does not accept the default format. The stream stays on your local network. A few seconds
 of delay is normal; protected video may be blank.
 
 FFmpeg must be installed separately (`brew install ffmpeg`). macino does not
-install it. **Send Mac audio to TV** is on by default and captures system audio
+install it. **Send system audio to TV** is on by default and captures system audio
 with Apple's ScreenCaptureKit. macino does not capture your microphone, install
 an audio driver or change your Mac's sound output. macOS asks for Screen
-Recording access the first time; allow macino and FFmpeg in **System Settings →
-Privacy & Security → Screen Recording** if either prompt appears. If you don't
+Recording access the first time. Enable macino in **System Settings →
+Privacy & Security → Screen Recording** and reopen it if needed. FFmpeg only encodes
+the captured media and does not need Screen Recording access. If you don't
 want sound in the TV stream, turn the option off. This feature uses DLNA/UPnP,
 not Miracast or Android TV.
 

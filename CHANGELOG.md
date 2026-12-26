@@ -1,5 +1,22 @@
 # What’s new
 
+## 1.1.6
+
+- Capture the selected display and system audio together and align their timestamps before encoding.
+- Add a Screen Recording permission control and clearer TV sharing status.
+- Keep DLNA control traffic on the local network and advertise a local interface address.
+
+## 1.1.5
+
+- Capture the Mac display with ScreenCaptureKit and pass frames to FFmpeg for encoding.
+- Keep the most recent frame while the desktop is still, and report capture permission failures.
+
+## 1.1.4
+
+- Allow local network device requests through App Transport Security.
+- Resolve TV playback services during discovery and report device description errors accurately.
+- Correct the DLNA content features response header.
+
 ## 1.1.3
 
 - Wait for the TV to receive stream data and report playback before showing it as sharing.

@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import CFNetwork
 
 // MARK: - Model
 
@@ -18,6 +17,7 @@ struct DLNADevice: Equatable, Hashable {
     var name: String
     var controlURL: URL?
     var serviceType: String?
+    var descriptionError: String? = nil
 
     static func == (a: DLNADevice, b: DLNADevice) -> Bool { a.uuid == b.uuid }
     func hash(into h: inout Hasher) { h.combine(uuid) }
@@ -145,7 +145,13 @@ enum SSDP {
     /// Fetches the device description and extracts name + AVTransport control endpoint.
     static func describe(_ device: DLNADevice) -> DLNADevice {
         var dev = device
-        guard let xml = httpGetString(device.location, timeout: 6) else { return dev }
+        let xml: String
+        do {
+            xml = try httpGetString(device.location, timeout: 6)
+        } catch {
+            dev.descriptionError = "macino found the TV but couldn't read its playback settings: \(error.localizedDescription)"
+            return dev
+        }
 
         if let name = rxFirst(xml, #"<friendlyName>([^<]*)</friendlyName>"#) {
             dev.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -165,31 +171,9 @@ enum SSDP {
 
 // MARK: - Synchronous HTTP helpers
 
-/// UPnP control and description requests stay on the LAN, even when a system
-/// proxy is enabled for internet traffic.
-private let localDLNASession: URLSession = {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.connectionProxyDictionary = [
-        kCFNetworkProxiesHTTPEnable as String: false,
-        kCFNetworkProxiesHTTPSEnable as String: false,
-        kCFNetworkProxiesSOCKSEnable as String: false,
-        kCFNetworkProxiesProxyAutoConfigEnable as String: false,
-        kCFNetworkProxiesProxyAutoDiscoveryEnable as String: false
-    ]
-    return URLSession(configuration: configuration)
-}()
-
-func httpGetString(_ url: URL, timeout: TimeInterval) -> String? {
-    var req = URLRequest(url: url, timeoutInterval: timeout)
-    req.setValue("macino (macOS)", forHTTPHeaderField: "User-Agent")
-    var result: String?
-    let sem = DispatchSemaphore(value: 0)
-    localDLNASession.dataTask(with: req) { data, _, _ in
-        if let d = data { result = String(decoding: d, as: UTF8.self) }
-        sem.signal()
-    }.resume()
-    _ = sem.wait(timeout: .now() + timeout + 2)
-    return result
+func httpGetString(_ url: URL, timeout: TimeInterval) throws -> String {
+    let data = try LANHTTP.request(url, headers: ["User-Agent": "macino (macOS)"], timeout: Int(timeout))
+    return String(decoding: data, as: UTF8.self)
 }
 
 // MARK: - AVTransport control
@@ -209,36 +193,11 @@ struct AVTransport {
         <s:Body><u:\(action) xmlns:u="\(stype)"><InstanceID>0</InstanceID>\(body)</u:\(action)></s:Body>
         </s:Envelope>
         """
-        var req = URLRequest(url: url, timeoutInterval: 10)
-        req.httpMethod = "POST"
-        req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
-        req.setValue("\"\(stype)#\(action)\"", forHTTPHeaderField: "SOAPAction")
-        req.setValue("macino (macOS)", forHTTPHeaderField: "User-Agent")
-        req.httpBody = Data(envelope.utf8)
-
-        var text = ""
-        var status = 0
-        var netError: String?
-        let sem = DispatchSemaphore(value: 0)
-        let task = localDLNASession.dataTask(with: req) { data, resp, err in
-            if let e = err { netError = e.localizedDescription }
-            status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if let d = data { text = String(decoding: d, as: UTF8.self) }
-            sem.signal()
-        }
-        task.resume()
-        guard sem.wait(timeout: .now() + 13) == .success else {
-            task.cancel()
-            throw DLNAError.network("The TV didn't respond. Check its network connection and try again.")
-        }
-
-        if let e = netError { throw DLNAError.network(e) }
-        guard status != 0 else { throw DLNAError.network("The TV didn't respond to the playback request.") }
-        if status >= 400 {
-            let code = Int(rxFirst(text, #"<errorCode>(\d+)</errorCode>"#) ?? "") ?? status
-            throw DLNAError.http(code, action)
-        }
-        return text
+        let data = try LANHTTP.request(url, method: "POST", headers: [
+            "Content-Type": "text/xml; charset=\"utf-8\"",
+            "SOAPAction": "\"\(stype)#\(action)\"", "User-Agent": "macino (macOS)"
+        ], body: Data(envelope.utf8), action: action)
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// Points the TV at `url` and starts playback.
