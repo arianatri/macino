@@ -6,6 +6,7 @@
 
 import Foundation
 import CoreGraphics
+import ScreenCaptureKit
 
 enum MirrorState {
     case idle
@@ -138,7 +139,7 @@ final class MirrorEngine {
 
     // MARK: - Control
 
-    func start(device: DLNADevice, profile: MirrorProfile, captureAudio: Bool, displayID: CGDirectDisplayID) {
+    func start(device: DLNADevice, profile: MirrorProfile, captureAudio: Bool, filter: SCContentFilter) {
         guard !isRunning else { return }
         stoppedByUser = false
         self.profile = profile
@@ -167,7 +168,7 @@ final class MirrorEngine {
                 self?.fail(message)
             }
             self.hub = hub
-            let capture = ScreenMediaCapture(videoFIFO: videoFIFO, audioFIFO: fifo, displayID: displayID)
+            let capture = ScreenMediaCapture(videoFIFO: videoFIFO, audioFIFO: fifo, displayID: CGMainDisplayID(), filter: filter)
             capture.onFailure = { [weak self] message in self?.fail(message) }
             self.mediaCapture = capture
             capture.start()

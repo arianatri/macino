@@ -13,6 +13,7 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let video: MediaFIFO
     private let audio: MediaFIFO?
     private let displayID: CGDirectDisplayID
+    private let selectedFilter: SCContentFilter?
     private let queue = DispatchQueue(label: "macino.tv.media", qos: .userInitiated)
     private let lock = NSLock()
     private var stopped = false
@@ -31,10 +32,11 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                                              channels: 2, interleaved: true)!
     var onFailure: ((String) -> Void)?
 
-    init(videoFIFO: URL, audioFIFO: URL?, displayID: CGDirectDisplayID) {
+    init(videoFIFO: URL, audioFIFO: URL?, displayID: CGDirectDisplayID, filter: SCContentFilter? = nil) {
         video = MediaFIFO(url: videoFIFO)
         audio = audioFIFO.map { MediaFIFO(url: $0) }
         self.displayID = displayID
+        self.selectedFilter = filter
     }
 
     func start() {
@@ -50,9 +52,15 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func capture() async {
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-                fail("The selected display is unavailable. Choose another display and try again."); return
+            let filter: SCContentFilter
+            if let selectedFilter {
+                filter = selectedFilter
+            } else {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                    fail("The selected display is unavailable. Choose another display and try again."); return
+                }
+                filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
             }
             let config = SCStreamConfiguration()
             config.width = Self.width; config.height = Self.height
@@ -62,7 +70,6 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             config.capturesAudio = audio != nil
             config.excludesCurrentProcessAudio = true
             config.sampleRate = 48_000; config.channelCount = 2
-            let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
             let capture = SCStream(filter: filter, configuration: config, delegate: self)
             try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             if audio != nil { try capture.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }

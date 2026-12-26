@@ -1,5 +1,9 @@
 # What’s new
 
+## 1.1.7
+
+- Use the macOS display picker to authorize the selected screen for each TV sharing session.
+
 ## 1.1.6
 
 - Capture the selected display and system audio together and align their timestamps before encoding.

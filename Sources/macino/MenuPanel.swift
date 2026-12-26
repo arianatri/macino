@@ -13,7 +13,7 @@ enum PanelDismissalPolicy {
     var dialogIsVisible = false
     var readerIsSelected = false
     var canDismissAutomatically: Bool {
-        PanelDismissalPolicy.canDismiss(inlineDialog: dialogIsVisible, nativeModal: NSApp.modalWindow != nil, attachedSheet: attachedSheet != nil, stickyTab: readerIsSelected)
+        PanelDismissalPolicy.canDismiss(inlineDialog: dialogIsVisible, nativeModal: NSApp.modalWindow != nil, attachedSheet: attachedSheet != nil, stickyTab: readerIsSelected || TVMirrorModel.shared.picking)
     }
     var canDismissExplicitly: Bool {
         PanelDismissalPolicy.canDismiss(inlineDialog: dialogIsVisible, nativeModal: NSApp.modalWindow != nil, attachedSheet: attachedSheet != nil)
