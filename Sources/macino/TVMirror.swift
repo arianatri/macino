@@ -43,16 +43,30 @@ final class TVMirrorModel: ObservableObject {
     @Published var displayChosen = false
     private let picker = TVDisplayPicker()
     private var displayFilter: SCContentFilter?
+    private var fallback: (device: DLNADevice, filter: SCContentFilter)?
     private let engine = MirrorEngine()
 
     private init() {
         engine.onState = { [weak self] state in
             guard let self else { return }
             switch state {
-            case .idle: self.sharing = false; self.status = "Sharing stopped."
+            case .idle: self.fallback = nil; self.sharing = false; self.status = "Sharing stopped."
             case .preparing(let message): self.sharing = true; self.status = message
-            case .mirroring(let name): self.sharing = true; self.status = "Sharing to \(name)."
-            case .failed(let message): self.sharing = false; self.status = message
+            case .mirroring(let name):
+                self.fallback = nil
+                self.sharing = true; self.status = "Sharing to \(name)."
+            case .failed(let message):
+                if message.contains("received data but didn't confirm playback"), let fallback = self.fallback {
+                    self.fallback = nil
+                    self.profileID = "m2ts-h264"
+                    self.sharing = true
+                    self.status = "The TV rejected that format. Trying H.264 / MPEG-TS…"
+                    self.engine.start(device: fallback.device, profile: .by(id: "m2ts-h264"),
+                                      captureAudio: self.audio, filter: fallback.filter)
+                } else {
+                    self.fallback = nil
+                    self.sharing = false; self.status = message
+                }
             }
         }
     }
@@ -112,11 +126,16 @@ final class TVMirrorModel: ObservableObject {
             return
         }
         guard let displayFilter else { chooseDisplay(); return }
+        // Some Samsung renderers advertise MPEG-2 profiles they cannot play
+        // from a live source. Retry once with the widely supported TS profile.
+        if selected.name.localizedCaseInsensitiveContains("Samsung") && profileID != "m2ts-h264" {
+            fallback = (selected, displayFilter)
+        } else { fallback = nil }
         engine.start(device: selected, profile: MirrorProfile.by(id: profileID), captureAudio: audio, filter: displayFilter)
         self.displayFilter = nil
         displayChosen = false
     }
-    func stop() { engine.stop(); sharing = false; status = "Sharing stopped." }
+    func stop() { fallback = nil; engine.stop(); sharing = false; status = "Sharing stopped." }
 }
 
 struct TVMirrorView: View {

@@ -1,5 +1,9 @@
 # What’s new
 
+## 1.1.9
+
+- Retry Samsung live playback with H.264 / MPEG-TS when an alternate format fails to start.
+
 ## 1.1.8
 
 - Serve the Samsung-compatible H.264 transport stream with matching DLNA metadata.
