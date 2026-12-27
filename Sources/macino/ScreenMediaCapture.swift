@@ -6,16 +6,18 @@ import Darwin
 import ScreenCaptureKit
 
 /// Captures the main display and its system audio in one ScreenCaptureKit stream.
-/// Both raw inputs advance on the same 25 Hz clock (1,920 audio frames per tick).
+/// Both raw inputs advance on the selected video clock at 48 kHz audio.
 final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     static let width = 1280
     static let height = 720
     private let video: MediaFIFO
     private let audio: MediaFIFO?
     private let displayID: CGDirectDisplayID
+    private let frameRate: MirrorFrameRate
     private let selectedFilter: SCContentFilter?
     private let queue = DispatchQueue(label: "macino.tv.media", qos: .userInitiated)
     private let lock = NSLock()
+    private let stopGroup = DispatchGroup()
     private var stopped = false
     private var stream: SCStream?
     private var timer: DispatchSourceTimer?
@@ -32,22 +34,32 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                                              channels: 2, interleaved: true)!
     var onFailure: ((String) -> Void)?
 
-    init(videoFIFO: URL, audioFIFO: URL?, displayID: CGDirectDisplayID, filter: SCContentFilter? = nil) {
+    init(videoFIFO: URL, audioFIFO: URL?, displayID: CGDirectDisplayID, filter: SCContentFilter? = nil, frameRate: MirrorFrameRate = .fps25) {
         video = MediaFIFO(url: videoFIFO)
         audio = audioFIFO.map { MediaFIFO(url: $0) }
         self.displayID = displayID
+        self.frameRate = frameRate
         self.selectedFilter = filter
     }
 
     func start() {
+        lock.lock()
+        guard !stopped else { lock.unlock(); return }
+        stopGroup.enter()
+        lock.unlock()
         _ = signal(SIGPIPE, SIG_IGN)
         guard video.prepare(), audio?.prepare() ?? true else {
-            stop(); onFailure?("macino couldn't prepare the media stream."); return
+            stop(); stopGroup.leave()
+            onFailure?("macino couldn't prepare the media stream."); return
         }
         video.onFailure = { [weak self] in self?.fail($0) }
         audio?.onFailure = { [weak self] in self?.fail($0) }
         video.connect(); audio?.connect()
-        Task { [weak self] in await self?.capture() }
+        // Include startup in shutdown so a late start cannot outlive cleanup.
+        Task { [self] in
+            if !isStopped { await capture() }
+            stopGroup.leave()
+        }
     }
 
     private func capture() async {
@@ -65,7 +77,7 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             let config = SCStreamConfiguration()
             config.width = Self.width; config.height = Self.height
             config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 25)
+            config.minimumFrameInterval = CMTime(value: 1, timescale: Int32(frameRate.rawValue))
             config.showsCursor = true
             config.capturesAudio = audio != nil
             config.excludesCurrentProcessAudio = true
@@ -89,8 +101,10 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard !isStopped, sample.isValid else { return }
-        if type == .screen { receiveVideo(sample) }
-        if type == .audio { receiveAudio(sample) }
+        autoreleasepool {
+            if type == .screen { receiveVideo(sample) }
+            if type == .audio { receiveAudio(sample) }
+        }
     }
 
     private func receiveVideo(_ sample: CMSampleBuffer) {
@@ -113,7 +127,7 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             frame = data
             let source = DispatchSource.makeTimerSource(queue: queue)
             // Give both capture outputs time to arrive before playing their timestamps.
-            source.schedule(deadline: .now() + .milliseconds(240), repeating: .milliseconds(40), leeway: .milliseconds(2))
+            source.schedule(deadline: .now() + .milliseconds(240), repeating: .nanoseconds(frameRate.intervalNanoseconds), leeway: .milliseconds(2))
             source.setEventHandler { [weak self] in self?.tick() }
             timer = source; source.resume()
             return
@@ -171,7 +185,7 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let frame else { return }
         video.send(frame)
         if let audio {
-            let count = 1_920 * 4
+            let count = Int(frameRate.audioFramesPerTick) * 4
             let available = min(count, pcm.count)
             var data = Data(pcm.prefix(available))
             pcm.removeFirst(available)
@@ -185,17 +199,42 @@ final class ScreenMediaCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
         }
-        tickPosition += 1_920
+        tickPosition += frameRate.audioFramesPerTick
     }
 
     private func fail(_ message: String) { if !isStopped { onFailure?(message) } }
     func stream(_ stream: SCStream, didStopWithError error: Error) { fail("Screen capture stopped. Check Screen Recording access and try again.") }
 
-    func stop() {
-        lock.lock(); stopped = true; let capture = stream; stream = nil; lock.unlock()
-        queue.async { [self] in timer?.cancel(); timer = nil; frame = nil; frames.removeAll(); pcm.removeAll(); pendingAudio.removeAll(); converter = nil }
-        video.stop(); audio?.stop()
-        if let capture { Task { try? await capture.stopCapture() } }
+    func stop(completion: @escaping () -> Void = {}) {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            stopGroup.notify(queue: .global(qos: .utility), execute: completion)
+            return
+        }
+        stopped = true
+        let capture = stream; stream = nil
+        // Register every cleanup before another caller can observe the stopped state.
+        stopGroup.enter(); stopGroup.enter()
+        if audio != nil { stopGroup.enter() }
+        if capture != nil { stopGroup.enter() }
+        lock.unlock()
+        queue.async { [self] in
+            timer?.cancel(); timer = nil
+            frame = nil; frames.removeAll(keepingCapacity: false)
+            pcm = Data(); pendingAudio = Data()
+            converter = nil; inputFormat = nil
+            stopGroup.leave()
+        }
+        video.stop { [stopGroup] in stopGroup.leave() }
+        audio?.stop { [stopGroup] in stopGroup.leave() }
+        if let capture {
+            Task { [stopGroup] in
+                try? await capture.stopCapture()
+                stopGroup.leave()
+            }
+        }
+        stopGroup.notify(queue: .global(qos: .utility), execute: completion)
     }
 }
 
@@ -257,12 +296,13 @@ private final class MediaFIFO {
             if !ok && !done { onFailure?("The media connection to FFmpeg stopped.") }
         }
     }
-    func stop() {
+    func stop(completion: @escaping () -> Void) {
         lock.lock(); stopped = true; lock.unlock()
         queue.async { [self] in
             lock.lock(); let descriptor = fd; fd = -1; lock.unlock()
             if descriptor >= 0 { close(descriptor) }
+            try? FileManager.default.removeItem(at: url)
+            completion()
         }
-        try? FileManager.default.removeItem(at: url)
     }
 }

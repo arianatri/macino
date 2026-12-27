@@ -23,6 +23,8 @@ final class HTTPStreamServer {
     private let hub: StreamHub
     private var listenFD: Int32 = -1
     private var running = false
+    private var clients = Set<Int32>()
+    private let workerGroup = DispatchGroup()
 
     private let lock = NSLock()
     private var sessionBase: Int?                  // hub offset of client offset 0
@@ -85,33 +87,55 @@ final class HTTPStreamServer {
             throw DLNAError.network("macino couldn't open the streaming port.")
         }
 
-        running = true
-        let acceptThread = Thread { [weak self] in self?.acceptLoop() }
+        lock.lock(); running = true; lock.unlock()
+        workerGroup.enter()
+        let acceptThread = Thread { [self] in
+            defer { workerGroup.leave() }
+            acceptLoop()
+        }
         acceptThread.name = "MirrorCast.HTTP"
         acceptThread.start()
     }
 
-    func stop() {
+    func stop(completion: @escaping () -> Void = {}) {
+        lock.lock()
         running = false
-        if listenFD >= 0 { close(listenFD); listenFD = -1 }
+        if listenFD >= 0 {
+            shutdown(listenFD, SHUT_RDWR)
+            close(listenFD); listenFD = -1
+        }
+        // Wake blocked readers and writers. The serving thread owns close().
+        for client in clients { shutdown(client, SHUT_RDWR) }
+        lock.unlock()
+        workerGroup.notify(queue: .global(qos: .utility), execute: completion)
     }
 
     // MARK: Accept / serve
 
     private func acceptLoop() {
-        while running {
-            let clientFD = accept(listenFD, nil, nil)
-            if clientFD < 0 { if running { usleep(100_000) }; continue }
+        while true {
+            lock.lock(); let listener = running ? listenFD : -1; lock.unlock()
+            if listener < 0 { return }
+            let clientFD = accept(listener, nil, nil)
+            if clientFD < 0 { usleep(100_000); continue }
+            lock.lock()
+            guard running else { close(clientFD); lock.unlock(); return }
+            clients.insert(clientFD); workerGroup.enter(); lock.unlock()
             var timeout = timeval(tv_sec: 20, tv_usec: 0)
             setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-            let t = Thread { [weak self] in self?.serve(clientFD) }
+            let t = Thread { [self] in
+                defer { workerGroup.leave() }
+                serve(clientFD)
+            }
             t.name = "MirrorCast.Client"
             t.start()
         }
     }
 
     private func serve(_ fd: Int32) {
-        defer { close(fd) }
+        defer {
+            lock.lock(); clients.remove(fd); close(fd); lock.unlock()
+        }
         if let expectedClientIP, peerAddress(fd) != expectedClientIP {
             _ = writeAll(fd, Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             return

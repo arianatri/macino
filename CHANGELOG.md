@@ -1,5 +1,11 @@
 # What’s new
 
+## 1.1.11
+
+- Choose the frame rate for TV sharing. H.264 offers 15–60 fps, while the PAL MPEG-2 profiles stay at 25 fps.
+- Clear streaming buffers and close network connections when sharing stops.
+- Stop the encoder and release capture resources after sharing ends.
+
 ## 1.1.10
 
 - Choose TV-only or Mac-and-TV sound during screen sharing.

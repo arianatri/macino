@@ -11,6 +11,13 @@
 
 import Foundation
 
+enum MirrorFrameRate: Int, CaseIterable {
+    case fps15 = 15, fps24 = 24, fps25 = 25, fps30 = 30, fps50 = 50, fps60 = 60
+    var title: String { "\(rawValue) fps" }
+    var audioFramesPerTick: Int64 { 48_000 / Int64(rawValue) }
+    var intervalNanoseconds: Int { Int((1_000_000_000.0 / Double(rawValue)).rounded()) }
+}
+
 struct MirrorProfile: Equatable {
     let id: String
     let title: String
@@ -108,15 +115,28 @@ struct MirrorProfile: Equatable {
         all.first { $0.id == id } ?? all[0]
     }
 
-    func ffmpegArguments(videoFIFOPath: String, audioFIFOPath: String?) -> [String] {
+    var frameRates: [MirrorFrameRate] {
+        // The advertised MPEG-2 PAL profiles use 25 fps.
+        id.contains("h264") ? MirrorFrameRate.allCases : [.fps25]
+    }
+
+    func ffmpegArguments(videoFIFOPath: String, audioFIFOPath: String?, frameRate: MirrorFrameRate = .fps25) -> [String] {
         var args = ["-hide_banner", "-loglevel", "warning", "-probesize", "32", "-analyzeduration", "0",
                     "-f", "rawvideo", "-pixel_format", "bgra", "-video_size", "1280x720",
-                    "-framerate", "25", "-i", videoFIFOPath]
+                    "-framerate", String(frameRate.rawValue), "-i", videoFIFOPath]
         if let audioFIFOPath {
             args += ["-probesize", "32", "-analyzeduration", "0", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", audioFIFOPath,
                      "-map", "0:v:0", "-map", "1:a:0"]
         }
-        args += videoArgs
+        var encoding = videoArgs
+        if let index = encoding.firstIndex(of: "-r") { encoding[index + 1] = String(frameRate.rawValue) }
+        if let index = encoding.firstIndex(of: "-g"), let original = Int(encoding[index + 1]) {
+            encoding[index + 1] = String(max(1, (original * frameRate.rawValue + 12) / 25))
+        }
+        if id == "m2ts-h264", frameRate.rawValue > 30, let index = encoding.firstIndex(of: "-level") {
+            encoding[index + 1] = "4.0"
+        }
+        args += encoding
         args += (audioFIFOPath != nil ? audioArgs : ["-an"])
         args += muxArgs
         args.append("pipe:1")

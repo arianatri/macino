@@ -48,7 +48,15 @@ final class TVMirrorModel: ObservableObject {
     }
     @Published var audioNotice: String?
     private var playing = false
-    @Published var profileID = "m2ts-h264"
+    @Published var profileID = "m2ts-h264" {
+        didSet {
+            if !availableFrameRates.contains(frameRate) { frameRate = .fps25 }
+        }
+    }
+    @Published var frameRate = MirrorFrameRate(rawValue: UserDefaults.standard.integer(forKey: "tvFrameRate")) ?? .fps25 {
+        didSet { UserDefaults.standard.set(frameRate.rawValue, forKey: "tvFrameRate") }
+    }
+    var availableFrameRates: [MirrorFrameRate] { MirrorProfile.by(id: profileID).frameRates }
     @Published var picking = false
     @Published var displayChosen = false
     private let picker = TVDisplayPicker()
@@ -77,7 +85,7 @@ final class TVMirrorModel: ObservableObject {
                     self.sharing = true
                     self.status = "The TV rejected that format. Trying H.264 / MPEG-TS…"
                     self.engine.start(device: fallback.device, profile: .by(id: "m2ts-h264"),
-                                      captureAudio: self.audio, filter: fallback.filter)
+                                      captureAudio: self.audio, filter: fallback.filter, frameRate: self.frameRate)
                 } else {
                     self.fallback = nil
                     self.sharing = false; self.status = message
@@ -162,7 +170,7 @@ final class TVMirrorModel: ObservableObject {
         if selected.name.localizedCaseInsensitiveContains("Samsung") && profileID != "m2ts-h264" {
             fallback = (selected, displayFilter)
         } else { fallback = nil }
-        engine.start(device: selected, profile: MirrorProfile.by(id: profileID), captureAudio: audio, filter: displayFilter)
+        engine.start(device: selected, profile: MirrorProfile.by(id: profileID), captureAudio: audio, filter: displayFilter, frameRate: frameRate)
         self.displayFilter = nil
         displayChosen = false
     }
@@ -194,6 +202,11 @@ struct TVMirrorView: View {
                 Picker("Video format", selection: $model.profileID) {
                     ForEach(MirrorProfile.all, id: \.id) { Text($0.title).tag($0.id) }
                 }.disabled(model.sharing)
+                Picker("Frame rate", selection: $model.frameRate) {
+                    ForEach(model.availableFrameRates, id: \.self) { rate in Text(rate.title).tag(rate) }
+                }
+                .disabled(model.sharing)
+                .help("Higher frame rates need more encoding power and Wi-Fi bandwidth. Start with 25 fps for older TVs.")
                 Toggle("Send system audio to TV", isOn: $model.audio).disabled(model.sharing)
                 if model.audio {
                     Picker("Sound output", selection: $model.soundRoute) {

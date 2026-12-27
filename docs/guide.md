@@ -47,10 +47,15 @@ start sharing. Stop sharing to end the stream. Choose another video profile if
 the TV doesn't accept the default format. A few seconds of delay is normal;
 protected video may be blank.
 
+Use **Frame rate** to choose the capture and encoding rate before sharing.
+Start with 25 fps on older TVs. H.264 also offers 15, 24, 30, 50 and 60 fps.
+Higher rates can increase CPU and network load. PAL MPEG-2 profiles use 25 fps.
+
 FFmpeg must be installed separately (`brew install ffmpeg`). macino does not
 install it. **Send system audio to TV** captures system sound with Apple's
-ScreenCaptureKit. The microphone is not captured and the Mac's audio output is
-unchanged. The macOS picker authorizes the selected display for the session.
+ScreenCaptureKit. The microphone is not captured. Choose **TV only** to mute
+the Mac's output during sharing, or **Mac and TV** to hear both. macino restores
+the Mac's output when sharing stops. The macOS picker authorizes the selected display for the session.
 This feature uses DLNA/UPnP and requires a compatible TV on the local network.
 
 ## Offline Reader

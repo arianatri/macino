@@ -35,10 +35,13 @@ final class StreamHub {
 
     static let chunkSize = 64 * 1024
     static let ringChunks = 768                       // ≈ 48 MiB history
+    static let maxRingBytes = 48 * 1024 * 1024
     static let burstBytes = 320 * chunkSize           // ≈ 20 MiB head start
 
     private let condition = NSCondition()
+    private let workerGroup = DispatchGroup()
     private var ring: [(offset: Int, data: Data)] = []
+    private var ringBytes = 0
     private var producedTotal = 0
     private var stopping = false
     private var process: Process?
@@ -62,17 +65,26 @@ final class StreamHub {
     // MARK: Lifecycle
 
     func start() {
-        let t = Thread { [weak self] in self?.pump() }
+        condition.lock()
+        guard !stopping else { condition.unlock(); return }
+        workerGroup.enter(); condition.unlock()
+        let t = Thread { [self] in
+            defer { workerGroup.leave() }
+            pump()
+        }
         t.name = "MirrorCast.Encoder"
         t.stackSize = 512 * 1024
         t.start()
     }
 
-    func stop() {
+    func stop(completion: @escaping () -> Void = {}) {
         condition.lock()
         stopping = true
         let child = process
         process = nil
+        // Readers wake below and cannot take any more references to these blocks.
+        ring.removeAll(keepingCapacity: false)
+        ringBytes = 0
         condition.broadcast()
         condition.unlock()
         if let child, child.isRunning {
@@ -81,6 +93,7 @@ final class StreamHub {
                 if child.isRunning { kill(child.processIdentifier, SIGKILL) }
             }
         }
+        workerGroup.notify(queue: .global(qos: .utility), execute: completion)
     }
 
     /// Blocks until `bytes` have been produced (or the timeout expires).
@@ -116,7 +129,17 @@ final class StreamHub {
                 return
             }
             condition.lock()
-            if stopping { condition.unlock(); if proc.isRunning { proc.terminate() }; return }
+            if stopping {
+                condition.unlock()
+                if proc.isRunning {
+                    proc.terminate()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                        if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+                    }
+                }
+                proc.waitUntilExit()
+                return
+            }
             process = proc
             condition.unlock()
             DispatchQueue.global(qos: .utility).async {
@@ -136,8 +159,11 @@ final class StreamHub {
                 condition.lock()
                 if stopping { condition.unlock(); break }
                 ring.append((offset: producedTotal, data: data))
+                ringBytes += data.count
                 producedTotal += data.count
-                while ring.count > Self.ringChunks { ring.removeFirst() }
+                while ring.count > Self.ringChunks || ringBytes > Self.maxRingBytes {
+                    ringBytes -= ring.removeFirst().data.count
+                }
                 condition.broadcast()
                 condition.unlock()
             }
